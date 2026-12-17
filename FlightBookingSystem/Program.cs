@@ -92,28 +92,33 @@ app.MapGet("/dbcheck", async () =>
     if (string.IsNullOrWhiteSpace(raw))
         return Results.Text("DATABASE_URL is missing on this service.", statusCode: 503);
 
-    string host;
+    var failures = new List<string>();
     try
     {
-        host = new Npgsql.NpgsqlConnectionStringBuilder(connectionString).Host;
+        foreach (var candidate in BuildConnectionStringCandidates(raw))
+        {
+            var host = new Npgsql.NpgsqlConnectionStringBuilder(candidate).Host;
+            try
+            {
+                await using var conn = new Npgsql.NpgsqlConnection(candidate);
+                await conn.OpenAsync();
+                await using var cmd = new Npgsql.NpgsqlCommand("SELECT 1", conn);
+                var value = await cmd.ExecuteScalarAsync();
+                return Results.Text($"OK | host={host} | SELECT 1 = {value}");
+            }
+            catch (Exception ex)
+            {
+                var message = ex.Message.Length > 180 ? ex.Message[..180] : ex.Message;
+                failures.Add($"FAIL | {host} | {ex.GetType().Name}: {message}");
+            }
+        }
     }
     catch (Exception ex)
     {
         return Results.Text($"Bad database config: {ex.GetType().Name}: {ex.Message}", statusCode: 503);
     }
 
-    try
-    {
-        await using var conn = new Npgsql.NpgsqlConnection(connectionString);
-        await conn.OpenAsync();
-        await using var cmd = new Npgsql.NpgsqlCommand("SELECT 1", conn);
-        var value = await cmd.ExecuteScalarAsync();
-        return Results.Text($"OK | host={host} | SELECT 1 = {value}");
-    }
-    catch (Exception ex)
-    {
-        return Results.Text($"FAIL | host={host} | {ex.GetType().Name}: {ex.Message}", statusCode: 503);
-    }
+    return Results.Text(string.Join("\n", failures), statusCode: 503);
 });
 
 app.MapControllerRoute(
@@ -197,7 +202,7 @@ static IEnumerable<string> BuildConnectionStringCandidates(string raw)
     var baseCs = BuildConnectionStringFromUrl(raw);
     var baseHost = new Npgsql.NpgsqlConnectionStringBuilder(baseCs).Host;
 
-    yield return new Npgsql.NpgsqlConnectionStringBuilder(baseCs) { Timeout = 3 }.ConnectionString;
+    yield return new Npgsql.NpgsqlConnectionStringBuilder(baseCs) { Timeout = 10 }.ConnectionString;
 
     // Internal Render hosts have no dot. If the service is in a different region,
     // try the matching public host for each Render region.
@@ -210,7 +215,7 @@ static IEnumerable<string> BuildConnectionStringCandidates(string raw)
         var candidate = new Npgsql.NpgsqlConnectionStringBuilder(baseCs)
         {
             Host = $"{baseHost}.{region}-postgres.render.com",
-            Timeout = 3
+            Timeout = 10
         };
         yield return candidate.ConnectionString;
     }
