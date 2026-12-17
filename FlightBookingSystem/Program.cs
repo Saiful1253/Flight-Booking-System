@@ -97,7 +97,9 @@ app.MapGet("/dbcheck", async () =>
     {
         foreach (var candidate in BuildConnectionStringCandidates(raw))
         {
-            var host = new Npgsql.NpgsqlConnectionStringBuilder(candidate).Host;
+            var settings = new Npgsql.NpgsqlConnectionStringBuilder(candidate);
+            var host = settings.Host;
+            var ssl = settings.SslMode;
             try
             {
                 await using var conn = new Npgsql.NpgsqlConnection(candidate);
@@ -109,7 +111,7 @@ app.MapGet("/dbcheck", async () =>
             catch (Exception ex)
             {
                 var message = ex.Message.Length > 180 ? ex.Message[..180] : ex.Message;
-                failures.Add($"FAIL | {host} | {ex.GetType().Name}: {message}");
+                failures.Add($"FAIL | {host} | ssl={ssl} | {ex.GetType().Name}: {message}");
             }
         }
     }
@@ -171,7 +173,9 @@ static async Task<string?> ResolveReachableConnectionStringAsync(IConfiguration 
     {
         foreach (var candidate in BuildConnectionStringCandidates(raw))
         {
-            var host = new Npgsql.NpgsqlConnectionStringBuilder(candidate).Host;
+            var settings = new Npgsql.NpgsqlConnectionStringBuilder(candidate);
+            var host = settings.Host;
+            var ssl = settings.SslMode;
             try
             {
                 await using var conn = new Npgsql.NpgsqlConnection(candidate);
@@ -184,7 +188,7 @@ static async Task<string?> ResolveReachableConnectionStringAsync(IConfiguration 
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"Database candidate {host} failed: {ex.Message}");
+                Console.Error.WriteLine($"Database candidate {host} (ssl={ssl}) failed: {ex.Message}");
             }
         }
     }
@@ -202,21 +206,32 @@ static IEnumerable<string> BuildConnectionStringCandidates(string raw)
     var baseCs = BuildConnectionStringFromUrl(raw);
     var baseHost = new Npgsql.NpgsqlConnectionStringBuilder(baseCs).Host;
 
-    yield return new Npgsql.NpgsqlConnectionStringBuilder(baseCs) { Timeout = 10 }.ConnectionString;
+    var hosts = new List<string> { baseHost };
 
     // Internal Render hosts have no dot. If the service is in a different region,
     // try the matching public host for each Render region.
-    if (baseHost.Contains('.'))
-        yield break;
-
-    string[] regions = ["oregon", "ohio", "virginia", "frankfurt", "singapore"];
-    foreach (var region in regions)
+    if (!baseHost.Contains('.'))
     {
-        var candidate = new Npgsql.NpgsqlConnectionStringBuilder(baseCs)
+        string[] regions = ["oregon", "ohio", "virginia", "frankfurt", "singapore"];
+        hosts.AddRange(regions.Select(region => $"{baseHost}.{region}-postgres.render.com"));
+    }
+
+    // External Render connections require TLS. Prefer is kept as a fallback for
+    // internal/self-signed setups.
+    foreach (var host in hosts)
+    {
+        yield return new Npgsql.NpgsqlConnectionStringBuilder(baseCs)
         {
-            Host = $"{baseHost}.{region}-postgres.render.com",
-            Timeout = 10
-        };
-        yield return candidate.ConnectionString;
+            Host = host,
+            SslMode = Npgsql.SslMode.Require,
+            Timeout = 5
+        }.ConnectionString;
+
+        yield return new Npgsql.NpgsqlConnectionStringBuilder(baseCs)
+        {
+            Host = host,
+            SslMode = Npgsql.SslMode.Prefer,
+            Timeout = 5
+        }.ConnectionString;
     }
 }
