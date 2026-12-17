@@ -95,6 +95,11 @@ app.MapGet("/dbcheck", async () =>
     var failures = new List<string>();
     try
     {
+        var preview = raw.StartsWith("postgres", StringComparison.OrdinalIgnoreCase)
+            ? DescribeDatabaseUrl(raw)
+            : "key/value connection string";
+        failures.Add($"CONFIG | {preview}");
+
         foreach (var candidate in BuildConnectionStringCandidates(raw))
         {
             var settings = new Npgsql.NpgsqlConnectionStringBuilder(candidate);
@@ -216,22 +221,42 @@ static IEnumerable<string> BuildConnectionStringCandidates(string raw)
         hosts.AddRange(regions.Select(region => $"{baseHost}.{region}-postgres.render.com"));
     }
 
-    // External Render connections require TLS. Prefer is kept as a fallback for
-    // internal/self-signed setups.
+    // External Render connections use managed TLS certificates. Try the common
+    // modes in order; internal/self-signed setups may only work with Require.
+    Npgsql.SslMode[] modes =
+    [
+        Npgsql.SslMode.Require,
+        Npgsql.SslMode.VerifyFull,
+        Npgsql.SslMode.Prefer
+    ];
+
     foreach (var host in hosts)
     {
-        yield return new Npgsql.NpgsqlConnectionStringBuilder(baseCs)
+        foreach (var mode in modes)
         {
-            Host = host,
-            SslMode = Npgsql.SslMode.Require,
-            Timeout = 5
-        }.ConnectionString;
+            yield return new Npgsql.NpgsqlConnectionStringBuilder(baseCs)
+            {
+                Host = host,
+                SslMode = mode,
+                Timeout = 3
+            }.ConnectionString;
+        }
+    }
+}
 
-        yield return new Npgsql.NpgsqlConnectionStringBuilder(baseCs)
-        {
-            Host = host,
-            SslMode = Npgsql.SslMode.Prefer,
-            Timeout = 5
-        }.ConnectionString;
+static string DescribeDatabaseUrl(string raw)
+{
+    try
+    {
+        var uri = new Uri(raw);
+        var userInfo = uri.UserInfo.Split(':', 2);
+        var user = Uri.UnescapeDataString(userInfo[0]);
+        var passwordLength = userInfo.Length > 1 ? Uri.UnescapeDataString(userInfo[1]).Length : 0;
+        return $"scheme={uri.Scheme} host={uri.Host} port={uri.Port} " +
+               $"user={user} db={uri.AbsolutePath.TrimStart('/')} passwordLength={passwordLength}";
+    }
+    catch (Exception ex)
+    {
+        return $"unparseable URL: {ex.Message}";
     }
 }
