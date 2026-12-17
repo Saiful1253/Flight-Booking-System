@@ -11,16 +11,29 @@ namespace FlightBookingSystem.Controllers;
 public class HomeController : Controller
 {
     private readonly AppDbContext _db;
+    private readonly ILogger<HomeController> _logger;
 
-    public HomeController(AppDbContext db) => _db = db;
+    public HomeController(AppDbContext db, ILogger<HomeController> logger)
+    {
+        _db = db;
+        _logger = logger;
+    }
 
     // ---------------- Landing page + flight search ----------------
     public async Task<IActionResult> Index()
     {
-        var vm = new FlightSearchViewModel
+        // Keep the landing page (and Render health checks targeting "/") alive
+        // even if the database is unavailable.
+        var vm = new FlightSearchViewModel();
+        try
         {
-            Airports = await _db.Airports.OrderBy(a => a.City).ToListAsync()
-        };
+            vm.Airports = await _db.Airports.OrderBy(a => a.City).ToListAsync();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Could not load airports for the landing page.");
+            ViewBag.DatabaseUnavailable = true;
+        }
         return View(vm);
     }
 

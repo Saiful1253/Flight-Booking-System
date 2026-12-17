@@ -13,6 +13,11 @@ if (!string.IsNullOrWhiteSpace(port))
 builder.Services.AddControllersWithViews();
 
 var connectionString = ResolveConnectionString(builder.Configuration);
+// Fallback keeps the web process alive (and Render health checks green) even when
+// no database env var was configured. DB-backed pages will report the problem.
+if (string.IsNullOrWhiteSpace(connectionString))
+    connectionString = "Host=localhost;Port=5432;Database=flight_booking;Username=postgres;Password=postgres";
+
 builder.Services.AddDbContext<AppDbContext>(options => options.UseNpgsql(connectionString));
 
 builder.Services.AddScoped<ActivityLogger>();
@@ -81,19 +86,26 @@ app.Run();
 
 // Accepts either a standard Npgsql connection string or a postgres:// URL
 // (the format Render provides via DATABASE_URL / fromDatabase.connectionString).
-static string ResolveConnectionString(IConfiguration config)
+// Returns null on missing/invalid config so the web service can still start.
+static string? ResolveConnectionString(IConfiguration config)
 {
-    var url = config["DATABASE_URL"];
-    if (!string.IsNullOrWhiteSpace(url))
-        return BuildConnectionStringFromUrl(url);
+    try
+    {
+        var url = config["DATABASE_URL"];
+        if (!string.IsNullOrWhiteSpace(url))
+            return BuildConnectionStringFromUrl(url);
 
-    // Render blueprints sometimes expose the value under this key name.
-    var alt = config["ConnectionStrings:DefaultConnection"];
-    if (!string.IsNullOrWhiteSpace(alt))
-        return BuildConnectionStringFromUrl(alt);
+        var alt = config["ConnectionStrings:DefaultConnection"];
+        if (!string.IsNullOrWhiteSpace(alt))
+            return BuildConnectionStringFromUrl(alt);
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"Database config error: {ex.Message}");
+    }
 
-    throw new InvalidOperationException(
-        "No database configured. Set DATABASE_URL or ConnectionStrings__DefaultConnection.");
+    Console.Error.WriteLine("DATABASE_URL is missing or invalid; database features are disabled.");
+    return null;
 }
 
 static string BuildConnectionStringFromUrl(string value)

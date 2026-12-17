@@ -11,6 +11,12 @@
 </section>
 
 <div class="container">
+    @if (ViewBag.DatabaseUnavailable == true)
+    {
+        <div class="alert alert-warning mt-3">
+            Database is currently unavailable. The site is online, but flight search and booking need a working <code>DATABASE_URL</code>.
+        </div>
+    }
     <div class="search-card">
         <form asp-controller="Home" asp-action="Search" method="get">
             <div class="search-grid">
