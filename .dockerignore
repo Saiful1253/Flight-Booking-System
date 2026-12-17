@@ -1,0 +1,8 @@
+**/bin/
+**/obj/
+**/appsettings.json
+**/appsettings.Development.json
+**/appsettings.Production.json
+.git/
+.playwright-mcp/
+.vscode/

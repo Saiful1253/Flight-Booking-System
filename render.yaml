@@ -1,5 +1,5 @@
-# Render Blueprint: creates a PostgreSQL database + a Docker web service that
-# deploys from GitHub (Saiful1253/Flight-Booking-System).
+# Render Blueprint: creates a PostgreSQL database + a Docker web service.
+# Deploy via Render "Blueprint" (recommended) or connect the repo as a Docker web service.
 databases:
   - name: flight-booking-db
     plan: free
@@ -10,6 +10,7 @@ services:
     name: flight-booking-system
     runtime: docker
     plan: free
+    healthCheckPath: /health
     envVars:
       - key: ASPNETCORE_ENVIRONMENT
         value: Production
@@ -17,4 +18,3 @@ services:
         fromDatabase:
           name: flight-booking-db
           property: connectionString
-    healthCheckPath: "/"

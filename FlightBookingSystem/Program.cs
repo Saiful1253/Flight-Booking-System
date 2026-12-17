@@ -5,10 +5,15 @@ using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
 
+// Render sets PORT; respect it when present (Dockerfile defaults to 10000).
+var port = Environment.GetEnvironmentVariable("PORT");
+if (!string.IsNullOrWhiteSpace(port))
+    builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
+
 builder.Services.AddControllersWithViews();
 
-builder.Services.AddDbContext<AppDbContext>(options =>
-    options.UseNpgsql(GetConnectionString(builder.Configuration)));
+var connectionString = ResolveConnectionString(builder.Configuration);
+builder.Services.AddDbContext<AppDbContext>(options => options.UseNpgsql(connectionString));
 
 builder.Services.AddScoped<ActivityLogger>();
 builder.Services.AddHttpContextAccessor();
@@ -23,13 +28,37 @@ builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationSc
         options.SlidingExpiration = true;
     });
 
+// Lightweight health endpoint for Render (does not touch the database).
+builder.Services.AddHealthChecks();
+
 var app = builder.Build();
 
-// Create the database and seed demo data on first run.
+// Create the database and seed demo data on first run. Retry a few times because
+// free-tier Postgres may be waking up; never crash the process on startup.
 using (var scope = app.Services.CreateScope())
 {
+    var logger = scope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("Startup");
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-    DbInitializer.Initialize(db);
+
+    for (var attempt = 1; attempt <= 5; attempt++)
+    {
+        try
+        {
+            DbInitializer.Initialize(db);
+            logger.LogInformation("Database ready.");
+            break;
+        }
+        catch (Exception ex) when (attempt < 5)
+        {
+            logger.LogWarning(ex, "Database init attempt {Attempt}/5 failed. Retrying in 5s...", attempt);
+            Thread.Sleep(TimeSpan.FromSeconds(5));
+        }
+        catch (Exception ex)
+        {
+            // Keep the app running so Render sees a live port and logs show the real error.
+            logger.LogError(ex, "Database init failed after 5 attempts. App will start without seed data.");
+        }
+    }
 }
 
 if (!app.Environment.IsDevelopment())
@@ -43,30 +72,56 @@ app.UseRouting();
 app.UseAuthentication();
 app.UseAuthorization();
 
+app.MapHealthChecks("/health");
 app.MapControllerRoute(
     name: "default",
     pattern: "{controller=Home}/{action=Index}/{id?}");
 
 app.Run();
 
-// Render.com (and most PaaS) provide a single DATABASE_URL in postgres://user:pass@host:port/db
-// format. Convert it to the Host=...;Username=... format Npgsql expects.
-static string GetConnectionString(IConfiguration config)
+// Accepts either a standard Npgsql connection string or a postgres:// URL
+// (the format Render provides via DATABASE_URL / fromDatabase.connectionString).
+static string ResolveConnectionString(IConfiguration config)
 {
-    var cs = config.GetConnectionString("DefaultConnection");
-    if (!string.IsNullOrWhiteSpace(cs)) return cs;
-
     var url = config["DATABASE_URL"];
-    if (string.IsNullOrWhiteSpace(url))
-        throw new InvalidOperationException(
-            "No database configured. Set ConnectionStrings__DefaultConnection or DATABASE_URL.");
+    if (!string.IsNullOrWhiteSpace(url))
+        return BuildConnectionStringFromUrl(url);
 
-    var uri = new Uri(url);
+    // Render blueprints sometimes expose the value under this key name.
+    var alt = config["ConnectionStrings:DefaultConnection"];
+    if (!string.IsNullOrWhiteSpace(alt))
+        return BuildConnectionStringFromUrl(alt);
+
+    throw new InvalidOperationException(
+        "No database configured. Set DATABASE_URL or ConnectionStrings__DefaultConnection.");
+}
+
+static string BuildConnectionStringFromUrl(string value)
+{
+    // Already a key/value Npgsql connection string.
+    if (value.Contains("Host=", StringComparison.OrdinalIgnoreCase))
+        return value;
+
+    if (!value.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase) &&
+        !value.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase))
+        throw new InvalidOperationException("Unsupported database connection string format.");
+
+    var uri = new Uri(value);
     var userInfo = uri.UserInfo.Split(':', 2);
     var user = Uri.UnescapeDataString(userInfo[0]);
     var password = userInfo.Length > 1 ? Uri.UnescapeDataString(userInfo[1]) : "";
-    var port = uri.Port > 0 ? uri.Port : 5432; // Uri.Port is -1 when the URL omits the port
+    var port = uri.Port > 0 ? uri.Port : 5432;
+    var database = uri.AbsolutePath.TrimStart('/');
 
-    return $"Host={uri.Host};Port={port};Database={uri.AbsolutePath.TrimStart('/')}" +
-           $";Username={user};Password={password};SSL Mode=Require;Trust Server Certificate=true";
+    var builder = new Npgsql.NpgsqlConnectionStringBuilder
+    {
+        Host = uri.Host,
+        Port = port,
+        Database = database,
+        Username = user,
+        Password = password,
+        SslMode = Npgsql.SslMode.Require
+    };
+
+    return builder.ConnectionString;
 }
