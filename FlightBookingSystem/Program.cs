@@ -78,6 +78,40 @@ app.UseAuthentication();
 app.UseAuthorization();
 
 app.MapHealthChecks("/health");
+
+// Temporary diagnostics: shows DB connectivity without exposing the password.
+app.MapGet("/dbcheck", async (IConfiguration config) =>
+{
+    var raw = config["DATABASE_URL"];
+    if (string.IsNullOrWhiteSpace(raw))
+        return Results.Text("DATABASE_URL is missing on this service.", statusCode: 503);
+
+    string cs;
+    string host;
+    try
+    {
+        cs = BuildConnectionStringFromUrl(raw)!;
+        host = new Npgsql.NpgsqlConnectionStringBuilder(cs).Host;
+    }
+    catch (Exception ex)
+    {
+        return Results.Text($"Bad DATABASE_URL: {ex.GetType().Name}: {ex.Message}", statusCode: 503);
+    }
+
+    try
+    {
+        await using var conn = new Npgsql.NpgsqlConnection(cs);
+        await conn.OpenAsync();
+        await using var cmd = new Npgsql.NpgsqlCommand("SELECT 1", conn);
+        var value = await cmd.ExecuteScalarAsync();
+        return Results.Text($"OK | host={host} | ssl=Prefer | SELECT 1 = {value}");
+    }
+    catch (Exception ex)
+    {
+        return Results.Text($"FAIL | host={host} | {ex.GetType().Name}: {ex.Message}", statusCode: 503);
+    }
+});
+
 app.MapControllerRoute(
     name: "default",
     pattern: "{controller=Home}/{action=Index}/{id?}");
@@ -132,7 +166,9 @@ static string BuildConnectionStringFromUrl(string value)
         Database = database,
         Username = user,
         Password = password,
-        SslMode = Npgsql.SslMode.Require
+        // Render internal connections support TLS with self-signed certs; Prefer
+        // works with both TLS and plaintext and avoids certificate validation issues.
+        SslMode = Npgsql.SslMode.Prefer
     };
 
     return builder.ConnectionString;
