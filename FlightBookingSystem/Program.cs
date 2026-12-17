@@ -10,9 +10,15 @@ var port = Environment.GetEnvironmentVariable("PORT");
 if (!string.IsNullOrWhiteSpace(port))
     builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
 
+var config = builder.Configuration;
+
 builder.Services.AddControllersWithViews();
 
-var connectionString = ResolveConnectionString(builder.Configuration);
+// Probe the configured host first, then Render's regional public hosts. Render's
+// internal hostname only resolves inside the same region; when the web service
+// and database are in different regions, the public host is required.
+var connectionString = await ResolveReachableConnectionStringAsync(config);
+
 // Fallback keeps the web process alive (and Render health checks green) even when
 // no database env var was configured. DB-backed pages will report the problem.
 if (string.IsNullOrWhiteSpace(connectionString))
@@ -80,31 +86,29 @@ app.UseAuthorization();
 app.MapHealthChecks("/health");
 
 // Temporary diagnostics: shows DB connectivity without exposing the password.
-app.MapGet("/dbcheck", async (IConfiguration config) =>
+app.MapGet("/dbcheck", async () =>
 {
-    var raw = config["DATABASE_URL"];
+    var raw = config["DATABASE_URL"] ?? config["ConnectionStrings:DefaultConnection"];
     if (string.IsNullOrWhiteSpace(raw))
         return Results.Text("DATABASE_URL is missing on this service.", statusCode: 503);
 
-    string cs;
     string host;
     try
     {
-        cs = BuildConnectionStringFromUrl(raw)!;
-        host = new Npgsql.NpgsqlConnectionStringBuilder(cs).Host;
+        host = new Npgsql.NpgsqlConnectionStringBuilder(connectionString).Host;
     }
     catch (Exception ex)
     {
-        return Results.Text($"Bad DATABASE_URL: {ex.GetType().Name}: {ex.Message}", statusCode: 503);
+        return Results.Text($"Bad database config: {ex.GetType().Name}: {ex.Message}", statusCode: 503);
     }
 
     try
     {
-        await using var conn = new Npgsql.NpgsqlConnection(cs);
+        await using var conn = new Npgsql.NpgsqlConnection(connectionString);
         await conn.OpenAsync();
         await using var cmd = new Npgsql.NpgsqlCommand("SELECT 1", conn);
         var value = await cmd.ExecuteScalarAsync();
-        return Results.Text($"OK | host={host} | ssl=Prefer | SELECT 1 = {value}");
+        return Results.Text($"OK | host={host} | SELECT 1 = {value}");
     }
     catch (Exception ex)
     {
@@ -120,28 +124,6 @@ app.Run();
 
 // Accepts either a standard Npgsql connection string or a postgres:// URL
 // (the format Render provides via DATABASE_URL / fromDatabase.connectionString).
-// Returns null on missing/invalid config so the web service can still start.
-static string? ResolveConnectionString(IConfiguration config)
-{
-    try
-    {
-        var url = config["DATABASE_URL"];
-        if (!string.IsNullOrWhiteSpace(url))
-            return BuildConnectionStringFromUrl(url);
-
-        var alt = config["ConnectionStrings:DefaultConnection"];
-        if (!string.IsNullOrWhiteSpace(alt))
-            return BuildConnectionStringFromUrl(alt);
-    }
-    catch (Exception ex)
-    {
-        Console.Error.WriteLine($"Database config error: {ex.Message}");
-    }
-
-    Console.Error.WriteLine("DATABASE_URL is missing or invalid; database features are disabled.");
-    return null;
-}
-
 static string BuildConnectionStringFromUrl(string value)
 {
     // Already a key/value Npgsql connection string.
@@ -159,17 +141,77 @@ static string BuildConnectionStringFromUrl(string value)
     var port = uri.Port > 0 ? uri.Port : 5432;
     var database = uri.AbsolutePath.TrimStart('/');
 
-    var builder = new Npgsql.NpgsqlConnectionStringBuilder
+    return new Npgsql.NpgsqlConnectionStringBuilder
     {
         Host = uri.Host,
         Port = port,
         Database = database,
         Username = user,
         Password = password,
-        // Render internal connections support TLS with self-signed certs; Prefer
-        // works with both TLS and plaintext and avoids certificate validation issues.
+        // Render internal connections support TLS with self-signed certificates.
         SslMode = Npgsql.SslMode.Prefer
-    };
+    }.ConnectionString;
+}
 
-    return builder.ConnectionString;
+static async Task<string?> ResolveReachableConnectionStringAsync(IConfiguration config)
+{
+    var raw = config["DATABASE_URL"] ?? config["ConnectionStrings:DefaultConnection"];
+    if (string.IsNullOrWhiteSpace(raw))
+    {
+        Console.Error.WriteLine("DATABASE_URL is missing; database features are disabled.");
+        return null;
+    }
+
+    try
+    {
+        foreach (var candidate in BuildConnectionStringCandidates(raw))
+        {
+            var host = new Npgsql.NpgsqlConnectionStringBuilder(candidate).Host;
+            try
+            {
+                await using var conn = new Npgsql.NpgsqlConnection(candidate);
+                await conn.OpenAsync();
+                await using var cmd = new Npgsql.NpgsqlCommand("SELECT 1", conn);
+                await cmd.ExecuteScalarAsync();
+
+                Console.WriteLine($"Database reachable via {host}.");
+                return candidate;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Database candidate {host} failed: {ex.Message}");
+            }
+        }
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"Database config error: {ex.Message}");
+    }
+
+    Console.Error.WriteLine("No reachable database host found; database features are disabled.");
+    return null;
+}
+
+static IEnumerable<string> BuildConnectionStringCandidates(string raw)
+{
+    var baseCs = BuildConnectionStringFromUrl(raw);
+    var baseHost = new Npgsql.NpgsqlConnectionStringBuilder(baseCs).Host;
+
+    yield return new Npgsql.NpgsqlConnectionStringBuilder(baseCs) { Timeout = 3 }.ConnectionString;
+
+    // Internal Render hosts have no dot. If the service is in a different region,
+    // try the matching public host for each Render region.
+    if (baseHost.Contains('.'))
+        yield break;
+
+    string[] regions = ["oregon", "ohio", "virginia", "frankfurt", "singapore"];
+    foreach (var region in regions)
+    {
+        var candidate = new Npgsql.NpgsqlConnectionStringBuilder(baseCs)
+        {
+            Host = $"{baseHost}.{region}-postgres.render.com",
+            Timeout = 3
+        };
+        yield return candidate.ConnectionString;
+    }
 }
